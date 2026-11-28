@@ -19,6 +19,26 @@ CREATE TABLE IF NOT EXISTS allocator_state (
 
 INSERT INTO allocator_state (id) VALUES (TRUE) ON CONFLICT DO NOTHING;
 
+-- 新库领号暂停控制（单行表，id 恒为 TRUE，独立于 allocator_state 热点行）。
+-- 设计要点：暂停/恢复只改这张表，绝不触碰 allocator_state 状态行，
+-- 因此即使另一事务正用 FOR UPDATE 锁住发号状态行，暂停设置也能立即写入并生效；
+-- 该表不在 /admin/reset 中清理，服务重启或重置演练后暂停设置仍然保留。
+--   paused     : 新库领号是否暂停
+--   generation : 暂停次数（单调递增，不随恢复回退）。领号请求在进入临界区前先记下
+--                当时的 generation，落锁后若发现 generation 已变化，说明处理期间
+--                发生过暂停，即使此刻已经恢复也必须退回（防止在途请求扣配额）。
+--   paused_at / resumed_at / reason : 审计字段
+CREATE TABLE IF NOT EXISTS new_claim_control (
+    id         BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
+    paused     BOOLEAN NOT NULL DEFAULT FALSE,
+    generation BIGINT NOT NULL DEFAULT 0,
+    reason     TEXT,
+    paused_at  TIMESTAMPTZ,
+    resumed_at TIMESTAMPTZ
+);
+
+INSERT INTO new_claim_control (id) VALUES (TRUE) ON CONFLICT DO NOTHING;
+
 -- 领号台账：每一次成功领号落一行；写单时把状态从 claimed 翻成 written
 CREATE TABLE IF NOT EXISTS number_claims (
     id              BIGSERIAL PRIMARY KEY,

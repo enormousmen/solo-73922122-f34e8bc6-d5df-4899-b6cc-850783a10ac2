@@ -6,6 +6,13 @@
   3. 切换成功后：旧库从 old_cursor 继续向上领 old_need 个；新库从 max_no 向下领 new_need 个。
      两段区间互不重叠，且都高于切换前已领出的所有号（已写单/已领待写都不会被占用）。
   4. 切换前旧库已领未写的号，切换后仍可写单。
+  5. 值班员可随时暂停/恢复新库领号，设置持久化在独立表 new_claim_control 中：
+     - 暂停/恢复只写控制表，不锁 allocator_state 状态行，状态行被别的事务锁住时
+       暂停依然立即生效；设置在服务重启与 /admin/reset 重置演练后保留；
+     - 暂停期间新库领号一律 409，旧库领号与两侧写单完全不受影响；
+     - 新库领号请求进入临界区前记录控制代际 generation，落锁后若发现代际已变化，
+       说明处理期间发生过暂停——即使此刻已经恢复也退回 409，在途请求绝不扣配额；
+     - 已成功领号的请求凭原幂等键仍可取回原单号（幂等重放优先于暂停判断）。
 
 并发策略：单行状态表是超热点，锁等待一律用 FOR UPDATE NOWAIT 快速失败，
 由应用层做有界抖动退避重试（见 _run_serialized）。好处：
@@ -16,6 +23,7 @@
 import random
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -72,6 +80,19 @@ class SwitchIn(BaseModel):
     new_need: int = Field(ge=0, description="切换后新库需要的新号数量")
 
 
+class PauseIn(BaseModel):
+    reason: Optional[str] = Field(default=None, max_length=200, description="暂停原因（审计用，可空）")
+
+
+class PauseOut(BaseModel):
+    paused: bool
+    generation: int
+    changed: bool = True          # False 表示本次调用前已是该状态（重复操作幂等）
+    reason: Optional[str] = None
+    paused_at: Optional[datetime] = None
+    resumed_at: Optional[datetime] = None
+
+
 # ---------- 应用生命周期 ----------
 
 @asynccontextmanager
@@ -94,6 +115,39 @@ def _lock_state(conn) -> dict:
     return dict(row)
 
 
+# ---------- 新库领号暂停控制 ----------
+
+def _read_new_claim_control(conn) -> dict:
+    """读取新库领号控制行（普通读，不等待任何锁——控制行只被暂停/恢复短暂持有）。"""
+    row = conn.execute(
+        "SELECT paused, generation, reason, paused_at, resumed_at"
+        " FROM new_claim_control WHERE id = TRUE"
+    ).fetchone()
+    return dict(row)
+
+
+def _check_new_claim_control(st: dict, gen_at_entry: Optional[int]) -> None:
+    """新库领号的暂停闸门。命中任一条件即业务拒绝（409，不重试、不扣配额）：
+
+    1. 当前处于暂停态；
+    2. 控制代际与请求进入时不同 —— 处理本请求期间发生过暂停，
+       即使已经恢复，在途请求也必须退回（暂停生效时未提交的请求不得扣配额）。
+    """
+    if st["paused"]:
+        raise HTTPException(409, detail={
+            "error": "新库领号已暂停，暂停期间不分配新号",
+            "code": "new_claims_paused",
+            "generation": st["generation"],
+        })
+    if gen_at_entry is not None and st["generation"] != gen_at_entry:
+        raise HTTPException(409, detail={
+            "error": "处理期间新库领号曾被暂停，请求退回且未扣配额，请用原幂等键或新键重试",
+            "code": "new_claim_paused_in_flight",
+            "generation_at_entry": gen_at_entry,
+            "generation_now": st["generation"],
+        })
+
+
 # ---------- 领号 ----------
 
 def _find_claim_by_key(conn, side: str, key: str) -> Optional[dict]:
@@ -107,17 +161,40 @@ def _find_claim_by_key(conn, side: str, key: str) -> Optional[dict]:
 
 @app.post("/claims", response_model=ClaimOut, status_code=201)
 def claim_number(body: ClaimIn):
-    """领一个号。旧库随时可领（切换后受 old_need 限额）；新库仅切换后可领（受 new_need 限额）。"""
+    """领一个号。旧库随时可领（切换后受 old_need 限额）；新库仅切换后可领（受 new_need 限额）。
+
+    新库额外受暂停闸门约束（见 _check_new_claim_control）：暂停中或处理期间发生过
+    暂停（代际变化）一律 409 退回，不推进游标、不耗配额。
+    """
     with pool.connection() as conn:
-        # 幂等重放：同一 (side, idempotency_key) 直接返回首次结果，不重复耗号
+        # 幂等重放：同一 (side, idempotency_key) 直接返回首次结果，不重复耗号。
+        # 重放优先于暂停判断——当轮已领到号的请求，暂停期间仍可凭原幂等键取回单号。
         if body.idempotency_key:
             hit = _find_claim_by_key(conn, body.side, body.idempotency_key)
             if hit:
                 return ClaimOut(**hit, reused=True)
 
+        # 新库请求：进入临界区前先记下控制代际，供“在途退回”判断（普通读，不碰状态行锁）
+        gen_at_entry: Optional[int] = None
+        if body.side == "new":
+            entry = _read_new_claim_control(conn)
+            gen_at_entry = entry["generation"]
+            if entry["paused"]:
+                _check_new_claim_control(entry, gen_at_entry)
+
         def attempt():
             with conn.transaction():
                 st = _lock_state(conn)
+                if body.side == "new":
+                    # 状态行锁拿到后再锁控制行（FOR SHARE 与暂停/恢复的 FOR UPDATE 冲突，
+                    # 但不阻塞普通领号之间并发；NOWAIT 快速失败重试，不在锁队列睡眠）。
+                    # 顺序很关键：被状态行锁挡住的在途请求会先经历暂停/恢复，落控制锁时
+                    # 由代际判断确定性退回；而暂停期间的新请求在入口普通读处就已被快速拒绝。
+                    ctl = dict(conn.execute(
+                        "SELECT paused, generation FROM new_claim_control"
+                        " WHERE id = TRUE FOR SHARE NOWAIT"
+                    ).fetchone())
+                    _check_new_claim_control(ctl, gen_at_entry)
                 if body.side == "old":
                     if st["switched"] and st["old_remaining"] <= 0:
                         raise HTTPException(409, "旧库切换后配额已用完")
@@ -229,7 +306,63 @@ def switch(body: SwitchIn):
         return _run_serialized(attempt)
 
 
-# ---------- 查询 / 演练辅助 ----------
+# ---------- 新库领号暂停 / 恢复 ----------
+
+def _serialize_control_row(conn):
+    """对控制行加 FOR UPDATE NOWAIT；与新库领号的 FOR SHARE 互斥，
+    保证暂停生效瞬间：先于暂停落锁的领号要么已完成、要么按新代际退回。"""
+    return conn.execute(
+        "SELECT paused, generation, reason, paused_at, resumed_at"
+        " FROM new_claim_control WHERE id = TRUE FOR UPDATE NOWAIT"
+    ).fetchone()
+
+
+@app.post("/admin/new-claims/pause", response_model=PauseOut)
+def pause_new_claims(body: PauseIn):
+    """暂停新库领号。
+
+    只写独立控制表 new_claim_control，不锁 allocator_state 发号状态行——
+    即使另一事务正锁住状态行，暂停也能立即写入并对后续/在途新库领号生效。
+    重复暂停为幂等操作：generation 不重复递增，changed=false。
+    """
+    with pool.connection() as conn:
+        def attempt():
+            with conn.transaction():
+                ctl = dict(_serialize_control_row(conn))
+                if ctl["paused"]:
+                    return PauseOut(changed=False, **ctl)
+                conn.execute(
+                    "UPDATE new_claim_control SET paused = TRUE,"
+                    " generation = generation + 1, reason = %s,"
+                    " paused_at = now(), resumed_at = NULL WHERE id = TRUE",
+                    (body.reason,),
+                )
+                row = dict(_read_new_claim_control(conn))
+                return PauseOut(changed=True, **row)
+
+        return _run_serialized(attempt)
+
+
+@app.post("/admin/new-claims/resume", response_model=PauseOut)
+def resume_new_claims():
+    """恢复新库领号。generation 不回退（保留“曾暂停”事实，供在途请求代际判断）。
+
+    同样只写控制表；状态行被锁住时恢复也能立即生效。重复恢复幂等（changed=false）。
+    """
+    with pool.connection() as conn:
+        def attempt():
+            with conn.transaction():
+                ctl = dict(_serialize_control_row(conn))
+                if not ctl["paused"]:
+                    return PauseOut(changed=False, **ctl)
+                conn.execute(
+                    "UPDATE new_claim_control SET paused = FALSE, resumed_at = now()"
+                    " WHERE id = TRUE"
+                )
+                row = dict(_read_new_claim_control(conn))
+                return PauseOut(changed=True, **row)
+
+        return _run_serialized(attempt)
 
 @app.get("/health")
 def health():
@@ -245,13 +378,17 @@ def state():
             "SELECT switched, max_no, old_cursor, new_cursor, old_remaining, new_remaining,"
             " old_need, new_need, switched_at FROM allocator_state WHERE id = TRUE"
         ).fetchone())
+        ctl = dict(conn.execute(
+            "SELECT paused, generation, reason, paused_at, resumed_at"
+            " FROM new_claim_control WHERE id = TRUE"
+        ).fetchone())
         counts = conn.execute(
             "SELECT side, status, count(*) AS n FROM number_claims GROUP BY side, status"
         ).fetchall()
     summary: dict = {"old": {"claimed": 0, "written": 0}, "new": {"claimed": 0, "written": 0}}
     for c in counts:
         summary[c["side"]][c["status"]] = c["n"]
-    return {"allocator": st, "claims": summary}
+    return {"allocator": st, "new_claim_control": ctl, "claims": summary}
 
 
 @app.get("/claims")
@@ -277,7 +414,11 @@ def list_waybills(side: Literal["old", "new"]):
 
 @app.post("/admin/reset")
 def reset():
-    """【仅演练用】清空全部数据，恢复初始状态，便于重复演练。"""
+    """【仅演练用】清空全部数据，恢复初始状态，便于重复演练。
+
+    注意：new_claim_control 不在清理范围内——暂停/恢复设置必须跨重置演练保留，
+    值班员停发新库单号的决策不会因为一次重置而被悄悄撤销。
+    """
     with pool.connection() as conn:
         def attempt():
             with conn.transaction():
@@ -290,6 +431,7 @@ def reset():
                     " new_cursor = NULL, old_remaining = NULL, new_remaining = 0,"
                     " old_need = NULL, new_need = NULL, switched_at = NULL WHERE id = TRUE"
                 )
+                # 故意不触碰 new_claim_control：暂停设置跨重置保留
                 return {"reset": True}
 
         return _run_serialized(attempt)

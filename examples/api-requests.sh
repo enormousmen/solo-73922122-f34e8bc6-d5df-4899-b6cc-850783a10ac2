@@ -60,3 +60,20 @@ req GET /state
 req GET /claims
 req GET "/waybills?side=old"
 req GET "/waybills?side=new"
+
+echo ""
+echo "###### 6. 新库领号暂停/恢复（标签机停机演练；持锁场景见 pause-demo.sh）"
+req POST /admin/reset                                                  # 清空台账（暂停设置保留）
+req POST /switch '{"max_no":50,"old_need":2,"new_need":5}'             # 新库号段 46..50
+req POST /claims '{"side":"new","idempotency_key":"new-order-1"}'      # 领到 50
+req POST /admin/new-claims/pause '{"reason":"标签机停机，停发新库单号"}'  # paused=true, generation+1
+req GET  /state                                       # new_claim_control.paused=true
+req POST /claims '{"side":"new"}'                     # 409 new_claims_paused：暂停期不发新号
+req POST /claims '{"side":"old"}'                     # 旧库照常领号
+req POST /waybills '{"side":"new","number":50,"cargo":"用已领号写单"}'  # 已领号照常写单
+req POST /claims '{"side":"new","idempotency_key":"new-order-1"}'  # 201 reused=true：原幂等键取回 50
+req POST /admin/new-claims/pause '{"reason":"重复暂停"}'         # changed=false：重复暂停幂等
+req POST /admin/new-claims/resume                     # 恢复；generation 不回退（在途退回依据）
+req POST /claims '{"side":"new"}'                     # 恢复后正常领到 49
+req POST /admin/reset                                 # 再次重置：台账清空，暂停设置仍保留
+req GET  /state
